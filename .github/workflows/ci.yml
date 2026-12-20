@@ -54,6 +54,16 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - run: cargo clippy ${{ matrix.args }} --all-targets --all-features -- -D warnings
+      # cargo leaves a shared prism off the library path of doctests built for a named target, so it is added here,
+      # once the tests are built: clippy above links prism statically.
+      - name: Put the shared prism on the library path
+        if: matrix.args != ''
+        shell: bash
+        run: |
+          cargo test ${{ matrix.args }} --no-run
+          dll=$(find "$PWD/target/${{ matrix.target }}/debug/build" -path '*/out/bin/prism.dll' | head -n 1)
+          test -n "$dll"
+          cygpath -w "$(dirname "$dll")" >> "$GITHUB_PATH"
       - run: cargo test ${{ matrix.args }}
       - run: cargo test ${{ matrix.args }} --all-features
   ios:
@@ -150,6 +160,35 @@ jobs:
             adb logcat -d -s PRISMER
             adb logcat -d -s PRISMER | grep -q "best Android Text to Speech"
             adb logcat -d -s PRISMER | grep -q "done"
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      # Miri checks the Rust side, including the custom backend trampolines driven directly, and runs no native code,
+      # so prism itself is not built: pointing PRISM_LIB_DIR anywhere skips that.
+      - run: cargo miri test -p prismer --lib
+        env:
+          PRISM_LIB_DIR: ${{ runner.temp }}/no-prism
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install prism's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglibmm-2.68-dev libspeechd-dev
+      # Builds prism-sys from the packaged sources alone, as crates.io would, to catch a file the exclude list drops.
+      - run: cargo package -p prism-sys
   docs:
     name: Docs
     runs-on: ubuntu-latest

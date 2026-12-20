@@ -4,31 +4,43 @@ Rust bindings to [prism](https://github.com/ethindp/prism), the platform-agnosti
 
 ## Crates
 
-- `prism-sys`: raw FFI bindings to the prism C API, `no_std`.
-- `prismer`: safe idiomatic wrapper.
+- `prismer`: the safe wrapper. Use this one.
+- `prism-sys`: the raw bindings to prism's C API, `no_std`.
 
 ## Quick start
 
 ```rust
 let prism = prismer::Prism::new()?;
 let backend = prism.create_best()?;
-backend.speak("Hello from Rust!", false)?;
+backend.speak("Hello from Rust!")?;
 ```
 
-See `crates/prismer/examples/speak.rs` for a fuller example, including feature detection and waiting for speech to finish.
+`speak` queues after whatever is being spoken; `speak_interrupting` silences it first, which is what a screen reader does for a new announcement. See `crates/prismer/examples/speak.rs` for a fuller example, including listing backends and waiting for speech to finish.
 
-## Picking a backend
+## Getting a backend
 
-There are four ways to get a backend:
+Every method returns a ready-to-use, initialized `Backend`:
 
-| Method | Backend state | Initialized on return |
+| Method | Which backend | Instance |
 | --- | --- | --- |
-| `create_best()` | private to you | yes |
-| `create(id)` | private to you | no, call `initialize()` |
-| `acquire_best()` | shared with other callers | yes |
-| `acquire(id)` | shared with other callers | maybe, call `initialize()` and treat `AlreadyInitialized` as success |
+| `create_best()` | the highest priority one that initializes | private |
+| `create(id)` | the one with that `BackendId` | private |
+| `acquire_best()` | the highest priority one that initializes | shared |
+| `acquire(id)` | the one with that `BackendId` | shared |
 
-Use `create_best()` unless you have a specific reason not to. The `acquire` family returns a cached instance, so a voice, rate, or pitch set through one handle is visible through every other handle to that backend. Reach for it only when sharing that state is what you want.
+Use `create_best()` unless you have a reason not to. A private instance's settings, such as voice and rate, are its own. A shared instance is cached by the registry: every handle to it sees the same settings, and calls through different handles take turns. `create_uninitialized(id)` returns an `UninitializedBackend`, to check a backend's features before committing to initializing it.
+
+Not every backend implements every operation; those it doesn't fail with `Error::NotImplemented`. Check `backend.features()` or `backend.supports(Features::...)` first.
+
+## Threads
+
+`Prism` and `Registry` are `Send` and `Sync`. `Backend` is `Send` but not `Sync`: move it between threads freely, and put it behind a `Mutex` to share it. Calling into a backend from inside one of its own calls, such as from a `speak_to_memory` callback, fails with `Error::Reentrant` instead of deadlocking or corrupting the backend.
+
+Some platforms restrict backends further:
+
+- On Apple platforms, AVSpeech and VoiceOver run on the main thread and block until it gets to them, so only use them off the main thread while the main thread services its run loop.
+- On Windows, the JAWS, Sense Reader, ZoomText and Window-Eyes backends create COM objects in the apartment of the thread that initializes them. If that thread is single-threaded, as GUI threads usually are, use the backend only from it.
+- On Android, create and use backends off the main thread; see below.
 
 ## Building
 
@@ -80,13 +92,14 @@ prism's Android backends are written in Java as much as C++, so an Android app n
 1. Build your Rust library with [cargo-ndk](https://github.com/bbqsrc/cargo-ndk), which hands prism-sys the NDK. On Windows, `ninja` has to be on `PATH`.
 2. Build prism's archive from the same prism prism-sys was built from, with `gradlew assembleRelease` in the `prism` submodule, and add it to your app with core library desugaring enabled. Besides the Java backends, it carries `libprism.so` for each ABI, and a manifest entry that hands prism the application context when the app starts.
 3. Load prism from a Java or Kotlin class of your app before your Rust library, with `System.loadLibrary("prism")`. prism finds its Java classes through the class loader of whatever loads it.
-4. Call `create_best`, `acquire_best` and `initialize` from a thread other than the main one. Starting Android's speech engine waits on a callback that arrives on the main thread, so on the main thread it times out and the backend fails to start.
+4. Call `prismer::android::assume_loaded_by_java()` once that is done. Until then, making a `Prism` fails with `Error::JniNotInitialized`, because prism's Android backends would otherwise dereference a null pointer.
+5. Create and use backends from a thread other than the main one. Starting Android's speech engine waits on a callback that arrives on the main thread, so on the main thread it times out and the backend fails to start.
 
 `examples/android` is a complete app doing all of this. With prism's archive built, `gradlew assembleDebug` there builds the Rust library and the app together.
 
 ## Custom backends
 
-You can write a backend in Rust and register it alongside prism's own. Implement `CustomBackend`, declare the operations you implemented, and freeze a registry:
+You can write a backend in Rust and register it alongside prism's own. Implement `CustomBackend`, declaring in `FEATURES` exactly the operations you implement, and build a registry:
 
 ```rust
 use prismer::{CustomBackend, Features, Prism, RegistryBuilder};
@@ -94,39 +107,57 @@ use prismer::{CustomBackend, Features, Prism, RegistryBuilder};
 struct Printer;
 
 impl CustomBackend for Printer {
-	fn speak(&mut self, text: &str, interrupt: bool) -> prismer::Result<()> {
+	const FEATURES: Features = Features::SPEAK.union(Features::SPEECH_ENGINE);
+
+	fn speak(&mut self, text: &str, _interrupt: bool) -> prismer::Result<()> {
 		println!("{text}");
 		Ok(())
 	}
 }
 
 let mut builder = RegistryBuilder::new()?;
-let id = builder.add_backend("Example Printer", 10, Features::SPEAK, || Some(Printer))?;
-let registry = builder.freeze()?;
+let id = builder.add_backend("Example Printer", 10, || Some(Printer))?;
+let registry = builder.build()?;
 let prism = Prism::builder().registry(&registry).build()?;
-let backend = prism.create(id)?;
+prism.create(id)?.speak("Hello")?;
 ```
 
-Every trait method defaults to `NotImplemented`, and the vtable handed to prism gets a pointer only for the features you declare, so the two can never disagree. The factory closure runs once per instance, so instances never share state. See `crates/prismer/examples/custom_backend.rs` for a full program.
+prism calls only the operations `FEATURES` declares. The factory runs once per instance, on any thread, so instances never share state. A panic in a backend is caught, and marks that instance broken rather than unwinding into C. See `crates/prismer/examples/custom_backend.rs` for a fuller program, including synthesis to memory.
 
-`RegistryBuilder::add_library` loads a prism plugin shared library and registers the backends it supplies.
+`RegistryBuilder::add_library` loads a prism plugin library. It is `unsafe`, because loading a library runs its code and Rust cannot check what that code does.
+
+## Availability
+
+`PrismBuilder::on_availability` starts a poll thread that reports backends becoming available or unavailable, for example a screen reader starting or exiting:
+
+```rust
+use prismer::{AvailabilityEvent, Prism};
+
+let prism = Prism::builder()
+	.on_availability(|event| {
+		if let AvailabilityEvent::Changed { name, available, .. } = event {
+			println!("{name} is now {}", if available { "available" } else { "unavailable" });
+		}
+	})
+	.build()?;
+```
 
 ## Logging
 
-The `log` module wraps prism's process-wide logger:
+prism's diagnostics are off by default. To see them:
 
 ```rust
-prismer::log::set_level(prismer::log::Level::Warn);
-prismer::log::set_handler(|level, source, message| {
-	eprintln!("[{level:?}] {source}: {message}");
-});
+use prismer::log::{self, LevelFilter};
+
+log::set_handler(|record| eprintln!("[{:?}] {}: {}", record.level(), record.source(), record.message()))?;
+log::set_level(LevelFilter::Info);
 ```
 
-The handler runs on prism's logging thread, so keep it quick. It is leaked on purpose: prism may still deliver to a replaced handler, so there is no safe moment to free one.
+The handler runs on a thread of prismer's, so it may do anything, including use backends. The `PRISM_LOG` environment variable (`trace`, `debug`, `info`, `warn`, `error`) makes prism print to standard error instead.
 
-## Status
+## Raw bindings
 
-Early draft, but the C API is fully covered: context init and configuration (including availability callbacks), registry queries, backend creation and acquisition, speech, braille, output, playback control, volume, rate, pitch, voice enumeration and selection, audio format queries, speak-to-memory with a closure callback, custom backends and plugin libraries through the registry builder, and the logging API.
+`prismer::sys` re-exports `prism-sys`, the raw `no_std` bindings, which are written by hand and checked against the vendored `prism.h` by a test that has the C compiler evaluate every structure layout and constant. `Backend::as_raw`, `into_raw` and `from_raw` convert between the two.
 
 ## License
 

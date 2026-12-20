@@ -1,7 +1,12 @@
-//! Builds and links the vendored prism library.
+//! Builds and links the vendored prism library, and compiles the probe the `abi` test checks the bindings against.
+
+#[path = "build/abi.rs"]
+mod abi;
 
 use std::{
-	env, fs,
+	env,
+	fmt::Write as _,
+	fs,
 	path::{Path, PathBuf},
 };
 
@@ -28,8 +33,19 @@ const APPLE_DEPLOYMENT_TARGETS: &[(&str, &str, (u32, u32))] = &[
 /// The oldest Android API level prism supports, from its Gradle build's `minSdk`.
 const ANDROID_PLATFORM: &str = "android-26";
 
+/// The `cfg` set when the ABI probe compiled, which enables the `abi` test.
+const ABI_PROBE_CFG: &str = "prism_sys_abi_probe";
+
 fn main() {
 	println!("cargo:rerun-if-env-changed=PRISM_LIB_DIR");
+	println!("cargo:rerun-if-env-changed=DOCS_RS");
+	println!("cargo:rustc-check-cfg=cfg({ABI_PROBE_CFG})");
+	// docs.rs builds documentation without a C++23 toolchain or the platform libraries prism needs, and rustdoc
+	// never links, so there is nothing to build there.
+	if env::var_os("DOCS_RS").is_some() {
+		return;
+	}
+	let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
 	let static_link = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
 		// An app on these can't load a library cargo built beside it, so prism goes into the app.
 		Ok("ios" | "tvos" | "watchos" | "visionos") => true,
@@ -37,23 +53,25 @@ fn main() {
 		Ok("android") => false,
 		_ => env::var("CARGO_FEATURE_STATIC").is_ok(),
 	};
-	let vendored = env::var("PRISM_LIB_DIR").map_or_else(
-		|_| Some(build_vendored(static_link)),
+	let install_prefix = env::var_os("PRISM_LIB_DIR").map_or_else(
+		|| Some(build_vendored(&manifest_dir, static_link)),
 		|dir| {
-			println!("cargo:rustc-link-search=native={dir}");
-			None
+			let dir = PathBuf::from(dir);
+			println!("cargo:rustc-link-search=native={}", dir.display());
+			dir.parent().map(Path::to_path_buf)
 		},
 	);
 	let kind = if static_link { "static" } else { "dylib" };
 	println!("cargo:rustc-link-lib={kind}=prism");
 	if static_link {
-		if let Some(dst) = vendored {
-			link_pkg_config_deps(&dst);
+		if let Some(prefix) = &install_prefix {
+			link_pkg_config_deps(prefix);
 		}
 		link_cpp_runtime();
 		link_windows_system_libs();
 		link_apple_frameworks();
 	}
+	build_abi_probe(&manifest_dir);
 }
 
 /// Links the Windows system libraries prism imports, which a shared prism
@@ -67,11 +85,13 @@ fn link_windows_system_libs() {
 	}
 }
 
-/// Links the pkg-config modules prism builds against on Linux, such as giomm, which a static prism also leaves to the final link.
+/// Links the pkg-config modules prism builds against on Linux, such as giomm, which a static prism also leaves to the
+/// final link.
 ///
-/// They're read from the `CMake` package prism installs, since which ones it uses depends on what the build machine has.
-fn link_pkg_config_deps(dst: &Path) {
-	let Ok(config) = fs::read_to_string(dst.join("share/prism/prism-config.cmake")) else {
+/// They're read from the `CMake` package prism installs, since which ones it uses depends on what the build machine
+/// has. A prebuilt prism from `PRISM_LIB_DIR` is looked for in the same layout, one directory up.
+fn link_pkg_config_deps(prefix: &Path) {
+	let Ok(config) = fs::read_to_string(prefix.join("share/prism/prism-config.cmake")) else {
 		return;
 	};
 	for line in config.lines().filter(|line| line.trim_start().starts_with("pkg_check_modules(")) {
@@ -92,7 +112,8 @@ fn link_pkg_config_deps(dst: &Path) {
 	}
 }
 
-/// Links the frameworks prism links on Apple platforms, in `PrismPlatformApple.cmake`, which a static prism leaves to the final link too.
+/// Links the frameworks prism links on Apple platforms, in `PrismPlatformApple.cmake`, which a static prism leaves to
+/// the final link too.
 fn link_apple_frameworks() {
 	let platform: &[&str] = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
 		Ok("macos") => &["AppKit", "CoreServices", "Security", "IOKit", "CoreFoundation"],
@@ -107,8 +128,8 @@ fn link_apple_frameworks() {
 	println!("cargo:rustc-link-lib=dylib=objc");
 }
 
-fn build_vendored(static_link: bool) -> PathBuf {
-	let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+/// Builds the vendored prism with `CMake` and returns the directory it was installed into.
+fn build_vendored(manifest_dir: &Path, static_link: bool) -> PathBuf {
 	let source = manifest_dir.join("prism");
 	assert!(
 		source.join("CMakeLists.txt").exists(),
@@ -116,10 +137,9 @@ fn build_vendored(static_link: bool) -> PathBuf {
 		 or set PRISM_LIB_DIR to a directory containing a prebuilt prism library",
 		source.display()
 	);
-	println!("cargo:rerun-if-changed=prism/CMakeLists.txt");
-	println!("cargo:rerun-if-changed=prism/cmake");
-	println!("cargo:rerun-if-changed=prism/source");
-	println!("cargo:rerun-if-changed=prism/include");
+	for input in ["CMakeLists.txt", "VERSION", "cmake", "source", "include", "third_party"] {
+		println!("cargo:rerun-if-changed=prism/{input}");
+	}
 	let mut cfg = Config::new(&source);
 	let _ = cfg.define("BUILD_SHARED_LIBS", if static_link { "OFF" } else { "ON" });
 	if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -140,6 +160,8 @@ fn build_vendored(static_link: bool) -> PathBuf {
 	let dst = cfg.build();
 	println!("cargo:rustc-link-search=native={}", dst.join("lib").display());
 	println!("cargo:rustc-link-search=native={}", dst.join("bin").display());
+	// Published to crates that depend on this one as DEP_PRISM_INCLUDE, for any C of their own.
+	println!("cargo:include={}", dst.join("include").display());
 	dst
 }
 
@@ -231,5 +253,75 @@ fn use_android_ndk(cfg: &mut Config) {
 	// The Visual Studio generator CMake picks on a Windows host can't build for Android.
 	if cfg!(windows) && env::var_os("CMAKE_GENERATOR").is_none() {
 		let _ = cfg.generator("Ninja");
+	}
+}
+
+/// Compiles a C file that evaluates every fact in [`abi`] against the vendored `prism.h`, and writes the Rust half the
+/// `abi` test compares it with.
+///
+/// The probe is a static library of its own that only that test links, so nothing reaches downstream binaries. A
+/// compiler that cannot build it only costs the test, which is compiled out, with a warning unless cross compiling.
+fn build_abi_probe(manifest_dir: &Path) {
+	let include = manifest_dir.join("prism/include");
+	println!("cargo:rerun-if-changed=build/abi.rs");
+	if !include.join("prism.h").exists() {
+		return;
+	}
+	let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+	let probe_dir = out.join("abi_probe");
+	fs::create_dir_all(&probe_dir).expect("OUT_DIR is writable");
+	// prism.h includes the version header CMake generates; the probe needs none of its values.
+	fs::write(
+		probe_dir.join("prism_version.h"),
+		"#define PRISM_VERSION_MAJOR 0\n#define PRISM_VERSION_MINOR 0\n#define PRISM_VERSION_PATCH 0\n\
+		 #define PRISM_VERSION_STRING \"\"\n",
+	)
+	.expect("OUT_DIR is writable");
+	let checks = abi::checks();
+	let mut c = String::from("#include <stddef.h>\n#include <stdint.h>\n#include <prism.h>\n");
+	let _ = writeln!(c, "const uint64_t prism_sys_abi_values[{}] = {{", checks.len());
+	// Split into functions small enough for Clippy's line limit, which the test cannot relax.
+	let mut rust = String::new();
+	let chunks = checks.chunks(64).count();
+	for (index, chunk) in checks.chunks(64).enumerate() {
+		let _ = writeln!(rust, "fn checks_{index}(out: &mut Vec<(&'static str, u64)>) {{\n\tout.extend([");
+		for (label, c_expr, rust_expr) in chunk {
+			let _ = writeln!(c, "\t(uint64_t)({c_expr}),");
+			let _ = writeln!(rust, "\t\t({label:?}, abi_value({rust_expr})),");
+		}
+		rust.push_str("\t]);\n}\n");
+	}
+	rust.push_str("/// Each fact's label and its value as the bindings declare it.\nfn checks() -> Vec<(&'static str, u64)> {\n\tlet mut out = Vec::new();\n");
+	for index in 0..chunks {
+		let _ = writeln!(rust, "\tchecks_{index}(&mut out);");
+	}
+	rust.push_str("\tout\n}\n");
+	c.push_str("};\n");
+	let _ = writeln!(
+		rust,
+		"#[link(name = \"prism_sys_abi_probe\", kind = \"static\")]\nunsafe extern \"C\" {{\n\t/// The same facts as \
+		 the C compiler sees them, in the same order.\n\tstatic prism_sys_abi_values: [u64; {}];\n}}",
+		checks.len()
+	);
+	let c_path = probe_dir.join("probe.c");
+	fs::write(&c_path, c).expect("OUT_DIR is writable");
+	fs::write(out.join("abi_checks.rs"), rust).expect("OUT_DIR is writable");
+	let result = cc::Build::new()
+		.file(&c_path)
+		.include(&probe_dir)
+		.include(&include)
+		.std("c11")
+		.define("PRISM_STATIC", None)
+		.cargo_metadata(false)
+		.try_compile("prism_sys_abi_probe");
+	match result {
+		Ok(()) => {
+			println!("cargo:rustc-link-search=native={}", out.display());
+			println!("cargo:rustc-cfg={ABI_PROBE_CFG}");
+		}
+		Err(e) if env::var("TARGET").ok() == env::var("HOST").ok() => {
+			println!("cargo:warning=could not compile prism's ABI probe, so the abi test is skipped: {e}");
+		}
+		Err(_) => {}
 	}
 }

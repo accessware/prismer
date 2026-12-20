@@ -1,68 +1,73 @@
 //! prism's process-wide logger.
+//!
+//! Messages are queued and delivered to the handler on a single logging thread that prism starts on first use and that
+//! runs until [`prism_log_shutdown`].
 
 use core::ffi::{c_char, c_int, c_void};
 
-/// The severity of a log message, or a threshold for delivering them.
+/// A `PrismLogLevel` value: the severity of a message, or a delivery threshold.
 pub type PrismLogLevel = c_int;
 
-/// The most verbose level, used for fine-grained tracing of internal operations.
+/// Fine-grained tracing of internal operations.
 pub const PRISM_LOG_LEVEL_TRACE: PrismLogLevel = 0;
-/// Diagnostic information useful during development.
+/// Diagnostics useful during development.
 pub const PRISM_LOG_LEVEL_DEBUG: PrismLogLevel = 1;
-/// Informational messages describing normal operation.
+/// Normal operation.
 pub const PRISM_LOG_LEVEL_INFO: PrismLogLevel = 2;
-/// Conditions that are not errors but MAY indicate a problem.
+/// Conditions that may indicate a problem.
 pub const PRISM_LOG_LEVEL_WARN: PrismLogLevel = 3;
-/// Error conditions.
+/// Errors.
 pub const PRISM_LOG_LEVEL_ERROR: PrismLogLevel = 4;
-/// Not a message severity. When supplied to `prism_set_log_level`, it suppresses all messages, since no message has a severity greater than or equal to it.
+/// Not a severity. As a threshold, suppresses every message. The default threshold.
 pub const PRISM_LOG_LEVEL_NONE: PrismLogLevel = 5;
 
-/// The type of a function invoked to deliver a single log message.
+/// Delivers one message. Both strings are NUL-terminated and valid only for the call. They are usually UTF-8, but a
+/// plugin can log arbitrary bytes.
 pub type PrismLogCallback = Option<
 	unsafe extern "C" fn(userdata: *mut c_void, level: PrismLogLevel, source: *const c_char, message: *const c_char),
 >;
 
-/// A structure pairing a log callback with an opaque user pointer.
+/// A log callback with the pointer passed to it.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PrismLogHandler {
-	/// The callback invoked to deliver messages, or `NULL` to install no handler. When `fn` is `NULL`, messages are discarded.
+	/// The callback, or null to discard messages.
 	pub fn_: PrismLogCallback,
-	/// An opaque pointer passed unmodified to `fn` on each invocation. Prism does not interpret or take ownership of this value. The lifetime of this value is the lifetime of the handler function, and therefore this value must be valid for as long as the handler is alive.
+	/// Passed unchanged to `fn_`.
 	pub userdata: *mut c_void,
 }
 
 unsafe extern "C" {
-	/// Installs the handler that receives log messages, replacing any previously installed handler.
+	/// Installs `handler` and returns the one it replaces.
+	///
+	/// prism copies the installed handler before delivering each batch of messages and calls the copy without holding
+	/// a lock, so the replaced handler may still be called after this returns. No call to prism reliably waits for
+	/// that to finish: [`prism_log_flush`] waits for queued messages, but not for the drop report prism can deliver
+	/// between batches.
 	///
 	/// # Safety
 	///
-	/// `handler.fn_`, if set, must be safe to call with `handler.userdata` from prism's logging thread, and that userdata must outlive the handler.
+	/// `handler.fn_`, if set, must be sound to call with `handler.userdata` from the logging thread, and remain so
+	/// indefinitely, since no point is known after which prism has stopped calling it.
 	pub fn prism_set_log_handler(handler: PrismLogHandler) -> PrismLogHandler;
-	/// Sets the minimum severity of messages that will be delivered.
+	/// Sets the threshold below which messages are discarded, and returns the previous one. Thread-safe.
+	pub safe fn prism_set_log_level(level: PrismLogLevel) -> PrismLogLevel;
+	/// Queues a message. The strings are copied.
 	///
 	/// # Safety
 	///
-	/// Safe to call at any time; this is `unsafe` only because it crosses the FFI boundary.
-	pub fn prism_set_log_level(level: PrismLogLevel) -> PrismLogLevel;
-	/// Emits a log message.
-	///
-	/// # Safety
-	///
-	/// `source` must be a non-null, NUL-terminated UTF-8 string valid for the call.
-	/// `message` must be a non-null, NUL-terminated UTF-8 string valid for the call.
+	/// `source` and `message` must be NUL-terminated strings valid for the call.
 	pub fn prism_log(level: PrismLogLevel, source: *const c_char, message: *const c_char);
-	/// Blocks until all messages queued before the call have been delivered.
+	/// Blocks until every message queued before the call has been delivered.
 	///
 	/// # Safety
 	///
-	/// Safe to call at any time; this is `unsafe` only because it crosses the FFI boundary.
+	/// Must not be called on the logging thread, which it would wait for forever.
 	pub fn prism_log_flush();
-	/// Stops the logging thread and releases the resources associated with the logger.
+	/// Delivers what is queued, then stops the logging thread for good.
 	///
 	/// # Safety
 	///
-	/// Safe to call at any time; this is `unsafe` only because it crosses the FFI boundary.
+	/// Must not be called on the logging thread, which it would try to join.
 	pub fn prism_log_shutdown();
 }

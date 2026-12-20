@@ -1,4 +1,7 @@
-//! The feature flags `prism_backend_get_features` reports.
+//! The feature flags `prism_backend_get_features` reports and custom backends declare.
+//!
+//! Bits not named here are reserved. prism may report bits this binding does not know, and rejects a custom backend
+//! that declares one it does not know.
 
 /// The underlying engine or service is available. This determination is advisory; `prism_backend_initialize` MAY still fail.
 pub const PRISM_BACKEND_IS_SUPPORTED_AT_RUNTIME: u64 = 1 << 0;
@@ -48,13 +51,13 @@ pub const PRISM_BACKEND_SUPPORTS_GET_CHANNELS: u64 = 1 << 22;
 pub const PRISM_BACKEND_SUPPORTS_GET_SAMPLE_RATE: u64 = 1 << 23;
 /// `prism_backend_get_bit_depth` is implemented.
 pub const PRISM_BACKEND_SUPPORTS_GET_BIT_DEPTH: u64 = 1 << 24;
-/// Reserved.
+/// The backend trims leading and trailing silence from speech it plays.
 pub const PRISM_BACKEND_PERFORMS_SILENCE_TRIMMING_ON_SPEAK: u64 = 1 << 25;
 /// The backend trims leading and trailing silence from the audio stream before delivering it to the audio callback.
 pub const PRISM_BACKEND_PERFORMS_SILENCE_TRIMMING_ON_SPEAK_TO_MEMORY: u64 = 1 << 26;
-/// Reserved.
+/// Reserved: never reported, and rejected in a custom backend's declaration.
 pub const PRISM_BACKEND_SUPPORTS_SPEAK_SSML: u64 = 1 << 27;
-/// Reserved.
+/// Reserved: never reported, and rejected in a custom backend's declaration.
 pub const PRISM_BACKEND_SUPPORTS_SPEAK_TO_MEMORY_SSML: u64 = 1 << 28;
 /// The backend presents text through a screen reader.
 pub const PRISM_BACKEND_IS_SCREEN_READER: u64 = 1 << 56;
@@ -62,5 +65,5 @@ pub const PRISM_BACKEND_IS_SCREEN_READER: u64 = 1 << 56;
 pub const PRISM_BACKEND_IS_SPEECH_ENGINE: u64 = 1 << 57;
 /// The backend is never selected by `prism_registry_create_best` or `prism_registry_acquire_best`, and is obtained only by requesting it by identifier or name.
 pub const PRISM_BACKEND_REQUIRES_EXPLICIT_SELECTION: u64 = 1 << 58;
-/// The highest bit reserved for feature flags.
+/// The highest bit of the feature word. Reserved.
 pub const PRISM_BACKEND_FEATURE_MAX_BIT: u64 = 1 << 63;

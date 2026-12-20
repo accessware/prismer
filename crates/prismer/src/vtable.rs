@@ -1,506 +1,543 @@
-use core::mem::size_of;
-use std::ffi::{CString, c_char, c_void};
+//! The C functions prism calls to run a [`CustomBackend`], and the vtable that names them.
+//!
+//! prism passes each function the pointer [`create`] returned for the instance. It is a boxed [`Instance`]: the
+//! backend value behind an [`Exclusive`], which turns a re-entrant call into an error, and keeps the backend value
+//! itself from being reached by two calls at once. That is not enough to make concurrent calls sound, which prism
+//! forbids anyway: a voice string returned by one call is only valid until the next. A panic is caught here, and marks
+//! the instance broken.
+
+use core::{ffi::c_char, mem::size_of, ptr};
+use std::ffi::{CStr, CString, c_void};
 
 use prism_sys as sys;
 
-use crate::{AudioSink, CustomBackend, Features, error::Result, util::str_from_ptr};
+use crate::{
+	AudioSink, CustomBackend, Features,
+	error::{Error, Result},
+	ffi,
+	sync::{CustomCall, Exclusive},
+};
 
-/// Per-instance state prism holds on our behalf.
-///
-/// `voice_string` backs the one pointer prism expects to stay valid until the
-/// next voice name or language query on the same instance.
-struct Instance<B> {
+/// What prism holds for each instance of a custom backend.
+type Instance<B> = Exclusive<State<B>>;
+
+struct State<B> {
 	backend: B,
+	/// The last voice name or language returned, which prism requires to stay valid until the next such call on the
+	/// instance. prism copies it before returning to its caller.
 	voice_string: Option<CString>,
+	/// Set once a method panics. The backend may have been left mid-update, so it is not called again.
+	broken: bool,
 }
 
-pub(crate) type Factory<B> = Box<dyn FnMut() -> Option<B> + Send>;
+/// Returns the features to declare to prism for `B`.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] if the declaration has bits prism would reject.
+pub(crate) fn declared_features<B: CustomBackend>() -> Result<Features> {
+	let features = B::FEATURES - Features::AVAILABLE;
+	let known = Features::OPERATIONS
+		| Features::SCREEN_READER
+		| Features::SPEECH_ENGINE
+		| Features::EXPLICIT_SELECTION_ONLY
+		| Features::TRIMS_SILENCE_ON_SPEAK
+		| Features::TRIMS_SILENCE_ON_SPEAK_TO_MEMORY;
+	if !known.contains(features) {
+		return Err(Error::InvalidArgument("CustomBackend::FEATURES has bits prism does not accept"));
+	}
+	if features.contains(Features::SCREEN_READER | Features::SPEECH_ENGINE) {
+		return Err(Error::InvalidArgument("CustomBackend::FEATURES has both SCREEN_READER and SPEECH_ENGINE"));
+	}
+	Ok(features)
+}
 
-const fn to_code(result: Result<()>) -> sys::PrismError {
+/// Runs `f` on an instance's backend, with re-entry refused and panics contained.
+///
+/// # Safety
+///
+/// `instance` must have come from [`create`] for this `B`, and not yet have been passed to [`destroy`].
+unsafe fn enter<B: CustomBackend, T>(instance: *mut c_void, f: impl FnOnce(&mut State<B>) -> Result<T>) -> Result<T> {
+	// SAFETY: as for `enter_as`, which this forwards to, for an operation other than initialization.
+	unsafe { enter_as::<B, T>(instance, false, f) }
+}
+
+/// [`enter`], noting whether the call is `initialize`.
+///
+/// # Safety
+///
+/// As for [`enter`].
+unsafe fn enter_as<B: CustomBackend, T>(
+	instance: *mut c_void,
+	initializing: bool,
+	f: impl FnOnce(&mut State<B>) -> Result<T>,
+) -> Result<T> {
+	let _call = CustomCall::enter(initializing);
+	// SAFETY: the caller guarantees `instance` is a live Instance<B> from create. prism destroys an instance only once
+	// no call on it is running, so it outlives this shared reference. Exclusive is Sync, so a shared reference is
+	// sound even if a misbehaving caller makes calls concurrently.
+	let instance = unsafe { &*instance.cast::<Instance<B>>() };
+	let entered = instance.enter(|state| {
+		if state.broken {
+			return Err(Error::BackendEnteredUndefinedState);
+		}
+		ffi::catch(|| f(&mut *state)).unwrap_or_else(|| {
+			state.broken = true;
+			Err(Error::BackendEnteredUndefinedState)
+		})
+	});
+	entered.unwrap_or(Err(Error::InvalidOperation))
+}
+
+/// Converts a result to the status prism expects.
+const fn status(result: Result<()>) -> sys::PrismError {
 	match result {
 		Ok(()) => sys::PRISM_OK,
-		Err(error) => error.to_raw(),
+		Err(error) => error.to_code(),
 	}
 }
 
+/// Borrows a text argument prism passes.
+///
 /// # Safety
 ///
-/// `instance` must be a pointer produced by [`create`] for the same `B`, and
-/// still alive.
-unsafe fn with<B: CustomBackend, T>(instance: *mut c_void, f: impl FnOnce(&mut Instance<B>) -> T) -> T {
-	// SAFETY: the caller guarantees `instance` is a live Instance<B>, and prism
-	// never invokes vtable functions concurrently for one instance, so this is
-	// the only reference while it is held.
-	let instance = unsafe { &mut *instance.cast::<Instance<B>>() };
-	f(instance)
+/// `text` must be null or a NUL-terminated string valid for `'a`.
+unsafe fn text_arg<'a>(text: *const c_char) -> Result<&'a str> {
+	if text.is_null() {
+		return Err(Error::InvalidParam);
+	}
+	// SAFETY: non-null, and the caller guarantees a NUL-terminated string valid for 'a.
+	unsafe { CStr::from_ptr(text) }.to_str().map_err(|_| Error::InvalidUtf8)
+}
+
+/// Runs `f` on an instance with a text argument.
+///
+/// # Safety
+///
+/// As for [`enter`] and [`text_arg`].
+unsafe fn with_text<B: CustomBackend>(
+	instance: *mut c_void,
+	text: *const c_char,
+	f: impl FnOnce(&mut B, &str) -> Result<()>,
+) -> sys::PrismError {
+	// SAFETY: the caller passes a string valid for this call, and an instance as `enter` requires.
+	status(
+		unsafe { text_arg(text) }
+			.and_then(|text| unsafe { enter::<B, _>(instance, |state| f(&mut state.backend, text)) }),
+	)
+}
+
+/// Runs a getter on an instance, writing its value through `out` on success.
+///
+/// # Safety
+///
+/// As for [`enter`], and `out` must be valid for a write of a `T`.
+unsafe fn get<B: CustomBackend, T>(
+	instance: *mut c_void,
+	out: *mut T,
+	f: impl FnOnce(&mut State<B>) -> Result<T>,
+) -> sys::PrismError {
+	// SAFETY: the caller passes an instance as `enter` requires.
+	match unsafe { enter::<B, T>(instance, f) } {
+		Ok(value) => {
+			// SAFETY: the caller guarantees `out` is valid for a write.
+			unsafe { out.write(value) };
+			sys::PRISM_OK
+		}
+		Err(error) => error.to_code(),
+	}
+}
+
+/// Stores a voice string in the instance and returns a pointer to it, valid until the next one is stored.
+fn park_voice_string<B>(state: &mut State<B>, text: String) -> Result<*const c_char> {
+	let text = CString::new(text).map_err(|_| Error::Internal)?;
+	Ok(state.voice_string.insert(text).as_ptr())
 }
 
 /// # Safety
 ///
-/// `userdata` must be the [`Factory<B>`] registered alongside this vtable.
-unsafe extern "C" fn create<B: CustomBackend>(userdata: *mut c_void) -> *mut c_void {
-	// SAFETY: the caller guarantees `userdata` points at the live factory, and
-	// prism calls this on one thread at a time for a given registration.
-	let factory = unsafe { &mut *userdata.cast::<Factory<B>>() };
-	factory().map_or(core::ptr::null_mut(), |backend| {
-		Box::into_raw(Box::new(Instance { backend, voice_string: None })).cast::<c_void>()
-	})
+/// `userdata` must be the `F` that `add_backend` boxed for this registration, not yet freed.
+unsafe extern "C" fn create<B, F>(userdata: *mut c_void) -> *mut c_void
+where
+	B: CustomBackend,
+	F: Fn() -> Option<B> + Send + Sync + 'static,
+{
+	// SAFETY: the caller guarantees `userdata` is the live boxed factory. prism frees it only after the registration
+	// is unreferenced, which cannot happen during a call that creates from it. F is Sync, so the shared reference is
+	// sound while other threads call create too, as prism allows.
+	let factory = unsafe { &*userdata.cast::<F>() };
+	let made = ffi::catch(|| {
+		factory().map(|backend| Box::new(Exclusive::new(State { backend, voice_string: None, broken: false })))
+	});
+	made.flatten().map_or(ptr::null_mut(), |instance| Box::into_raw(instance).cast())
 }
 
 /// # Safety
 ///
-/// `instance` must be a pointer produced by [`create`] for the same `B`, not
-/// yet destroyed.
+/// `instance` must have come from [`create`] for this `B`, and must not be used again.
 unsafe extern "C" fn destroy<B: CustomBackend>(instance: *mut c_void) {
-	// SAFETY: the caller guarantees this pointer came from create::<B> and that
-	// prism calls destroy exactly once per instance.
-	drop(unsafe { Box::from_raw(instance.cast::<Instance<B>>()) });
+	// SAFETY: the caller guarantees the pointer came from Box::into_raw in create::<B, _>, and prism destroys each
+	// instance exactly once, after every call on it has returned.
+	let instance = unsafe { Box::from_raw(instance.cast::<Instance<B>>()) };
+	let _ = ffi::catch(move || drop(instance));
 }
 
 /// # Safety
 ///
-/// `userdata` must be the [`Factory<B>`] passed to `add_backend`, not yet
-/// freed.
-pub(crate) unsafe extern "C" fn free_factory<B: CustomBackend>(userdata: *mut c_void) {
-	// SAFETY: prism calls this exactly once per add_backend call, after every
-	// destroy arising from the registration.
-	drop(unsafe { Box::from_raw(userdata.cast::<Factory<B>>()) });
+/// `userdata` must be the `F` that `add_backend` boxed, and must not be used again.
+pub(crate) unsafe extern "C" fn free_factory<F: Send + 'static>(userdata: *mut c_void) {
+	// SAFETY: the caller guarantees the pointer came from Box::into_raw in add_backend. prism frees it exactly once,
+	// after every instance made from it is destroyed, and F is Send, so dropping it on whichever thread prism uses is
+	// sound.
+	let factory = unsafe { Box::from_raw(userdata.cast::<F>()) };
+	let _ = ffi::catch(move || drop(factory));
 }
+
+// Every function below is called by prism with an `instance` from create::<B, _> that has not been destroyed, with
+// text arguments that are NUL-terminated and valid for the call, and with out-parameters valid for a write. That is
+// the contract of a custom backend's vtable, in prism's custom backends chapter, and each function's SAFETY comment
+// relies on it.
 
 /// # Safety
 ///
-/// Every function below takes an `instance` produced by [`create`] for the same
-/// `B`. String arguments are non-null, NUL-terminated and valid for the call,
-/// and out-parameters are writable. prism guarantees all of this before it
-/// consults a vtable.
+/// See the contract above.
 unsafe extern "C" fn is_supported<B: CustomBackend>(instance: *mut c_void) -> bool {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| i.backend.is_supported()) }
+	// SAFETY: prism passes a live instance, per the contract above.
+	unsafe { enter::<B, _>(instance, |state| Ok(state.backend.is_available())) }.unwrap_or(false)
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
+/// See the contract above.
 unsafe extern "C" fn initialize<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.initialize())) }
+	// SAFETY: prism passes a live instance, per the contract above.
+	let result = unsafe { enter_as::<B, _>(instance, true, |state| state.backend.initialize()) };
+	// prism marks the instance initialized only on success, so this error would leave it unusable, which is not what
+	// a backend reporting it means.
+	status(if result == Err(Error::AlreadyInitialized) { Ok(()) } else { result })
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
+/// See the contract above.
 unsafe extern "C" fn speak<B: CustomBackend>(
 	instance: *mut c_void,
 	text: *const c_char,
 	interrupt: bool,
 ) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above; prism validates `text` as
-	// non-null, NUL-terminated UTF-8 before calling.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.speak(str_from_ptr(text), interrupt))) }
+	// SAFETY: prism passes a live instance and valid text, per the contract above.
+	unsafe { with_text::<B>(instance, text, |backend, text| backend.speak(text, interrupt)) }
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
+/// See the contract above. `callback` and `userdata` must be valid until this returns.
 unsafe extern "C" fn speak_to_memory<B: CustomBackend>(
 	instance: *mut c_void,
 	text: *const c_char,
 	callback: sys::PrismAudioCallback,
-	callback_userdata: *mut c_void,
+	userdata: *mut c_void,
 ) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above. The sink borrows for this
-	// call only, which is what prism requires of custom backends.
-	unsafe {
-		with::<B, _>(instance, |i| {
-			let mut sink = AudioSink::new(callback, callback_userdata);
-			to_code(i.backend.speak_to_memory(str_from_ptr(text), &mut sink))
-		})
-	}
+	// SAFETY: prism passes this callback and userdata for this call only, and the sink cannot outlive the closure,
+	// which runs within it.
+	let mut sink = unsafe { AudioSink::new(callback, userdata) };
+	// SAFETY: prism passes a live instance and valid text, per the contract above.
+	unsafe { with_text::<B>(instance, text, |backend, text| backend.speak_to_memory(text, &mut sink)) }
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
+/// See the contract above.
 unsafe extern "C" fn braille<B: CustomBackend>(instance: *mut c_void, text: *const c_char) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.braille(str_from_ptr(text)))) }
+	// SAFETY: prism passes a live instance and valid text, per the contract above.
+	unsafe { with_text::<B>(instance, text, CustomBackend::braille) }
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
+/// See the contract above.
 unsafe extern "C" fn output<B: CustomBackend>(
 	instance: *mut c_void,
 	text: *const c_char,
 	interrupt: bool,
 ) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.output(str_from_ptr(text), interrupt))) }
+	// SAFETY: prism passes a live instance and valid text, per the contract above.
+	unsafe { with_text::<B>(instance, text, |backend, text| backend.output(text, interrupt)) }
+}
+
+/// Defines vtable functions that take only the instance and return a status.
+macro_rules! actions {
+	($($name:ident => $method:ident;)*) => {$(
+		/// # Safety
+		///
+		/// See the contract above.
+		unsafe extern "C" fn $name<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
+			// SAFETY: prism passes a live instance, per the contract above.
+			status(unsafe { enter::<B, _>(instance, |state| state.backend.$method()) })
+		}
+	)*};
+}
+
+actions! {
+	stop => stop;
+	pause => pause;
+	resume => resume;
+	refresh_voices => refresh_voices;
+}
+
+/// Defines vtable functions that pass one value to the backend and return a status.
+macro_rules! setters {
+	($($name:ident => $method:ident($ty:ty);)*) => {$(
+		/// # Safety
+		///
+		/// See the contract above.
+		unsafe extern "C" fn $name<B: CustomBackend>(instance: *mut c_void, value: $ty) -> sys::PrismError {
+			// SAFETY: prism passes a live instance, per the contract above.
+			status(unsafe { enter::<B, _>(instance, |state| state.backend.$method(value)) })
+		}
+	)*};
+}
+
+setters! {
+	set_volume => set_volume(f32);
+	set_rate => set_rate(f32);
+	set_pitch => set_pitch(f32);
+	set_voice => set_voice(usize);
+}
+
+/// Defines vtable functions that write one value from the backend through an out-parameter.
+macro_rules! getters {
+	($($name:ident => $method:ident -> $ty:ty;)*) => {$(
+		/// # Safety
+		///
+		/// See the contract above.
+		unsafe extern "C" fn $name<B: CustomBackend>(instance: *mut c_void, out: *mut $ty) -> sys::PrismError {
+			// SAFETY: prism passes a live instance and a writable out-parameter, per the contract above.
+			unsafe { get::<B, $ty>(instance, out, |state| state.backend.$method()) }
+		}
+	)*};
+}
+
+getters! {
+	is_speaking => is_speaking -> bool;
+	get_volume => volume -> f32;
+	get_rate => rate -> f32;
+	get_pitch => pitch -> f32;
+	count_voices => voice_count -> usize;
+	get_voice => voice -> usize;
+	get_channels => channels -> usize;
+	get_sample_rate => sample_rate -> usize;
+	get_bit_depth => bit_depth -> usize;
 }
 
 /// # Safety
 ///
-/// See [`is_supported`].
-unsafe extern "C" fn stop<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.stop())) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn pause<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.pause())) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn resume<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.resume())) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn is_speaking<B: CustomBackend>(instance: *mut c_void, out: *mut bool) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above; `out` is writable and is
-	// only written on success.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.is_speaking() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn set_volume<B: CustomBackend>(instance: *mut c_void, volume: f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.set_volume(volume))) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_volume<B: CustomBackend>(instance: *mut c_void, out: *mut f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.volume() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn set_rate<B: CustomBackend>(instance: *mut c_void, rate: f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.set_rate(rate))) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_rate<B: CustomBackend>(instance: *mut c_void, out: *mut f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.rate() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn set_pitch<B: CustomBackend>(instance: *mut c_void, pitch: f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.set_pitch(pitch))) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_pitch<B: CustomBackend>(instance: *mut c_void, out: *mut f32) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.pitch() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn refresh_voices<B: CustomBackend>(instance: *mut c_void) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.refresh_voices())) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn count_voices<B: CustomBackend>(instance: *mut c_void, out: *mut usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.voice_count() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
+/// See the contract above.
 unsafe extern "C" fn get_voice_name<B: CustomBackend>(
 	instance: *mut c_void,
-	voice_id: usize,
+	index: usize,
 	out: *mut *const c_char,
 ) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above. The CString is parked in
-	// the instance, so the pointer stays valid until the next name or language
-	// query on this instance, which is exactly what prism promises callers.
+	// SAFETY: prism passes a live instance and a writable out-parameter, per the contract above. The string stays in
+	// the instance until the next voice string call on it, and prism copies it before making another call.
 	unsafe {
-		with::<B, _>(instance, |i| match i.backend.voice_name(voice_id) {
-			Ok(name) => match CString::new(name) {
-				Ok(name) => {
-					out.write(i.voice_string.insert(name).as_ptr());
-					sys::PRISM_OK
-				}
-				Err(_) => sys::PRISM_ERROR_INVALID_PARAM,
-			},
-			Err(error) => error.to_raw(),
+		get::<B, _>(instance, out, |state| {
+			let name = state.backend.voice_name(index)?;
+			park_voice_string(state, name)
 		})
 	}
 }
 
 /// # Safety
 ///
-/// See [`is_supported`]. `out` must be writable.
+/// See the contract above.
 unsafe extern "C" fn get_voice_language<B: CustomBackend>(
 	instance: *mut c_void,
-	voice_id: usize,
+	index: usize,
 	out: *mut *const c_char,
 ) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above, and the note on
-	// get_voice_name about how long the returned pointer stays valid.
+	// SAFETY: as for get_voice_name.
 	unsafe {
-		with::<B, _>(instance, |i| match i.backend.voice_language(voice_id) {
-			Ok(language) => match CString::new(language) {
-				Ok(language) => {
-					out.write(i.voice_string.insert(language).as_ptr());
-					sys::PRISM_OK
-				}
-				Err(_) => sys::PRISM_ERROR_INVALID_PARAM,
-			},
-			Err(error) => error.to_raw(),
+		get::<B, _>(instance, out, |state| {
+			let language = state.backend.voice_language(index)?;
+			park_voice_string(state, language)
 		})
 	}
 }
 
-/// # Safety
-///
-/// See [`is_supported`].
-unsafe extern "C" fn set_voice<B: CustomBackend>(instance: *mut c_void, voice_id: usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe { with::<B, _>(instance, |i| to_code(i.backend.set_voice(voice_id))) }
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_voice<B: CustomBackend>(instance: *mut c_void, out: *mut usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.voice() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
+/// Builds the vtable for `B` made by `F`, with a function for each operation `features` declares and none for the
+/// rest, which is the consistency prism requires.
+pub(crate) fn vtable_for<B, F>(features: Features) -> sys::PrismBackendVTable
+where
+	B: CustomBackend,
+	F: Fn() -> Option<B> + Send + Sync + 'static,
+{
+	macro_rules! declared {
+		($flag:ident, $function:expr) => {
+			if features.contains(Features::$flag) { Some($function) } else { None }
+		};
 	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_channels<B: CustomBackend>(instance: *mut c_void, out: *mut usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.channels() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_sample_rate<B: CustomBackend>(instance: *mut c_void, out: *mut usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.sample_rate() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// # Safety
-///
-/// See [`is_supported`]. `out` must be writable.
-unsafe extern "C" fn get_bit_depth<B: CustomBackend>(instance: *mut c_void, out: *mut usize) -> sys::PrismError {
-	// SAFETY: see the module's vtable contract above.
-	unsafe {
-		with::<B, _>(instance, |i| match i.backend.bit_depth() {
-			Ok(value) => {
-				out.write(value);
-				sys::PRISM_OK
-			}
-			Err(error) => error.to_raw(),
-		})
-	}
-}
-
-/// Builds the vtable for `B`, installing a pointer for each declared operation
-/// and leaving the rest null.
-///
-/// prism rejects a registration whose declared features and non-null members
-/// disagree, so the two are derived from one `features` value here rather than
-/// stated twice.
-pub(crate) fn vtable_for<B: CustomBackend>(features: Features) -> sys::PrismBackendVTable {
-	let mut vtable = sys::PrismBackendVTable {
+	sys::PrismBackendVTable {
 		size: size_of::<sys::PrismBackendVTable>(),
-		create: Some(create::<B>),
+		create: Some(create::<B, F>),
 		destroy: Some(destroy::<B>),
 		is_supported: Some(is_supported::<B>),
 		initialize: Some(initialize::<B>),
-		speak: None,
-		speak_to_memory: None,
-		braille: None,
-		output: None,
-		stop: None,
-		pause: None,
-		resume: None,
-		is_speaking: None,
-		set_volume: None,
-		get_volume: None,
-		set_rate: None,
-		get_rate: None,
-		set_pitch: None,
-		get_pitch: None,
-		refresh_voices: None,
-		count_voices: None,
-		get_voice_name: None,
-		get_voice_language: None,
-		set_voice: None,
-		get_voice: None,
-		get_channels: None,
-		get_sample_rate: None,
-		get_bit_depth: None,
+		speak: declared!(SPEAK, speak::<B>),
+		speak_to_memory: declared!(SPEAK_TO_MEMORY, speak_to_memory::<B>),
+		braille: declared!(BRAILLE, braille::<B>),
+		output: declared!(OUTPUT, output::<B>),
+		stop: declared!(STOP, stop::<B>),
+		pause: declared!(PAUSE, pause::<B>),
+		resume: declared!(RESUME, resume::<B>),
+		is_speaking: declared!(IS_SPEAKING, is_speaking::<B>),
+		set_volume: declared!(SET_VOLUME, set_volume::<B>),
+		get_volume: declared!(GET_VOLUME, get_volume::<B>),
+		set_rate: declared!(SET_RATE, set_rate::<B>),
+		get_rate: declared!(GET_RATE, get_rate::<B>),
+		set_pitch: declared!(SET_PITCH, set_pitch::<B>),
+		get_pitch: declared!(GET_PITCH, get_pitch::<B>),
+		refresh_voices: declared!(REFRESH_VOICES, refresh_voices::<B>),
+		count_voices: declared!(COUNT_VOICES, count_voices::<B>),
+		get_voice_name: declared!(GET_VOICE_NAME, get_voice_name::<B>),
+		get_voice_language: declared!(GET_VOICE_LANGUAGE, get_voice_language::<B>),
+		set_voice: declared!(SET_VOICE, set_voice::<B>),
+		get_voice: declared!(GET_VOICE, get_voice::<B>),
+		get_channels: declared!(GET_CHANNELS, get_channels::<B>),
+		get_sample_rate: declared!(GET_SAMPLE_RATE, get_sample_rate::<B>),
+		get_bit_depth: declared!(GET_BIT_DEPTH, get_bit_depth::<B>),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	//! Drives the vtable as prism would, without prism, so that Miri can check the unsafe code here.
+
+	use core::ffi::CStr;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
 	};
-	if features.contains(Features::SPEAK) {
-		vtable.speak = Some(speak::<B>);
+
+	use super::*;
+
+	struct Test {
+		drops: Arc<AtomicUsize>,
+		volume: f32,
 	}
-	if features.contains(Features::SPEAK_TO_MEMORY) {
-		vtable.speak_to_memory = Some(speak_to_memory::<B>);
+
+	impl Drop for Test {
+		fn drop(&mut self) {
+			let _ = self.drops.fetch_add(1, Ordering::SeqCst);
+		}
 	}
-	if features.contains(Features::BRAILLE) {
-		vtable.braille = Some(braille::<B>);
+
+	impl CustomBackend for Test {
+		const FEATURES: Features = Features::SPEAK
+			.union(Features::SPEAK_TO_MEMORY)
+			.union(Features::GET_VOLUME)
+			.union(Features::SET_VOLUME)
+			.union(Features::GET_VOICE_NAME);
+
+		fn speak(&mut self, text: &str, _interrupt: bool) -> Result<()> {
+			assert_ne!(text, "panic", "asked to");
+			Ok(())
+		}
+
+		fn speak_to_memory(&mut self, text: &str, sink: &mut AudioSink<'_>) -> Result<()> {
+			let samples: Vec<f32> = text.bytes().map(f32::from).collect();
+			sink.write(&samples, 1, 8000)
+		}
+
+		fn set_volume(&mut self, volume: f32) -> Result<()> {
+			self.volume = volume;
+			Ok(())
+		}
+
+		fn volume(&mut self) -> Result<f32> {
+			Ok(self.volume)
+		}
+
+		fn voice_name(&mut self, index: usize) -> Result<String> {
+			Ok(format!("voice {index}"))
+		}
 	}
-	if features.contains(Features::OUTPUT) {
-		vtable.output = Some(output::<B>);
+
+	unsafe extern "C" fn collect(
+		userdata: *mut c_void,
+		samples: *const f32,
+		count: usize,
+		channels: usize,
+		rate: usize,
+	) {
+		// SAFETY: the test passes a Vec<f32> as userdata, and the sink passes `count` samples valid for the call.
+		let (out, samples) =
+			unsafe { (&mut *userdata.cast::<Vec<f32>>(), core::slice::from_raw_parts(samples, count)) };
+		assert_eq!((channels, rate), (1, 8000));
+		out.extend_from_slice(samples);
 	}
-	if features.contains(Features::STOP) {
-		vtable.stop = Some(stop::<B>);
+
+	#[test]
+	fn a_vtable_runs_an_instance_from_creation_to_freeing() {
+		let drops = Arc::new(AtomicUsize::new(0));
+		let factory = {
+			let drops = Arc::clone(&drops);
+			move || Some(Test { drops: Arc::clone(&drops), volume: 0.5 })
+		};
+		exercise(factory, &drops);
+		assert_eq!(Arc::strong_count(&drops), 1, "the factory was freed");
 	}
-	if features.contains(Features::PAUSE) {
-		vtable.pause = Some(pause::<B>);
+
+	fn exercise<F: Fn() -> Option<Test> + Send + Sync + 'static>(factory: F, drops: &AtomicUsize) {
+		let features = declared_features::<Test>().unwrap();
+		let table = vtable_for::<Test, F>(features);
+		assert!(table.braille.is_none() && table.speak.is_some());
+		let userdata = Box::into_raw(Box::new(factory)).cast::<c_void>();
+		// SAFETY: every call below follows the contract prism keeps: the instance comes from create, out-parameters
+		// are locals, strings are C string literals, and destroy and free_factory run once, last.
+		unsafe {
+			let instance = table.create.unwrap()(userdata);
+			assert!(!instance.is_null());
+			assert!(table.is_supported.unwrap()(instance));
+			assert_eq!(table.initialize.unwrap()(instance), sys::PRISM_OK);
+			assert_eq!(table.speak.unwrap()(instance, c"hello".as_ptr(), false), sys::PRISM_OK);
+			assert_eq!(table.speak.unwrap()(instance, ptr::null(), false), sys::PRISM_ERROR_INVALID_PARAM);
+			assert_eq!(table.speak.unwrap()(instance, c"\xFF".as_ptr(), false), sys::PRISM_ERROR_INVALID_UTF8);
+
+			assert_eq!(table.set_volume.unwrap()(instance, 0.25), sys::PRISM_OK);
+			let mut volume = 0.0;
+			assert_eq!(table.get_volume.unwrap()(instance, &raw mut volume), sys::PRISM_OK);
+			assert!((volume - 0.25).abs() < f32::EPSILON);
+
+			let mut name = ptr::null();
+			assert_eq!(table.get_voice_name.unwrap()(instance, 3, &raw mut name), sys::PRISM_OK);
+			assert_eq!(CStr::from_ptr(name).to_str(), Ok("voice 3"));
+			// The next query replaces the string, as prism allows.
+			assert_eq!(table.get_voice_name.unwrap()(instance, 4, &raw mut name), sys::PRISM_OK);
+			assert_eq!(CStr::from_ptr(name).to_str(), Ok("voice 4"));
+
+			let mut audio = Vec::<f32>::new();
+			let code = table.speak_to_memory.unwrap()(instance, c"ab".as_ptr(), Some(collect), (&raw mut audio).cast());
+			assert_eq!(code, sys::PRISM_OK);
+			assert_eq!(audio, [97.0, 98.0]);
+
+			// A panic breaks the instance for good.
+			assert_eq!(
+				table.speak.unwrap()(instance, c"panic".as_ptr(), false),
+				sys::PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE
+			);
+			assert_eq!(
+				table.speak.unwrap()(instance, c"hello".as_ptr(), false),
+				sys::PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE
+			);
+			assert!(!table.is_supported.unwrap()(instance));
+
+			let second = table.create.unwrap()(userdata);
+			assert_eq!(table.speak.unwrap()(second, c"hello".as_ptr(), false), sys::PRISM_OK);
+			table.destroy.unwrap()(second);
+			table.destroy.unwrap()(instance);
+			assert_eq!(drops.load(Ordering::SeqCst), 2);
+			free_factory::<F>(userdata);
+		}
 	}
-	if features.contains(Features::RESUME) {
-		vtable.resume = Some(resume::<B>);
-	}
-	if features.contains(Features::IS_SPEAKING) {
-		vtable.is_speaking = Some(is_speaking::<B>);
-	}
-	if features.contains(Features::SET_VOLUME) {
-		vtable.set_volume = Some(set_volume::<B>);
-	}
-	if features.contains(Features::GET_VOLUME) {
-		vtable.get_volume = Some(get_volume::<B>);
-	}
-	if features.contains(Features::SET_RATE) {
-		vtable.set_rate = Some(set_rate::<B>);
-	}
-	if features.contains(Features::GET_RATE) {
-		vtable.get_rate = Some(get_rate::<B>);
-	}
-	if features.contains(Features::SET_PITCH) {
-		vtable.set_pitch = Some(set_pitch::<B>);
-	}
-	if features.contains(Features::GET_PITCH) {
-		vtable.get_pitch = Some(get_pitch::<B>);
-	}
-	if features.contains(Features::REFRESH_VOICES) {
-		vtable.refresh_voices = Some(refresh_voices::<B>);
-	}
-	if features.contains(Features::COUNT_VOICES) {
-		vtable.count_voices = Some(count_voices::<B>);
-	}
-	if features.contains(Features::GET_VOICE_NAME) {
-		vtable.get_voice_name = Some(get_voice_name::<B>);
-	}
-	if features.contains(Features::GET_VOICE_LANGUAGE) {
-		vtable.get_voice_language = Some(get_voice_language::<B>);
-	}
-	if features.contains(Features::SET_VOICE) {
-		vtable.set_voice = Some(set_voice::<B>);
-	}
-	if features.contains(Features::GET_VOICE) {
-		vtable.get_voice = Some(get_voice::<B>);
-	}
-	if features.contains(Features::GET_CHANNELS) {
-		vtable.get_channels = Some(get_channels::<B>);
-	}
-	if features.contains(Features::GET_SAMPLE_RATE) {
-		vtable.get_sample_rate = Some(get_sample_rate::<B>);
-	}
-	if features.contains(Features::GET_BIT_DEPTH) {
-		vtable.get_bit_depth = Some(get_bit_depth::<B>);
-	}
-	vtable
 }

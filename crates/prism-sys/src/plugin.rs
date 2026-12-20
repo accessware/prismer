@@ -71,6 +71,9 @@ pub struct PrismPluginBackend {
 	pub plugin_version: u64,
 }
 
-/// The entry point a prism plugin shared library exports.
+/// The entry point a prism plugin shared library exports, under the unmangled name `prism_plugin_query`.
+///
+/// prism calls it with increasing `index` from zero until it returns null. Each descriptor returned must stay valid until
+/// the next call or the end of loading; the vtable and userdata it names must stay valid while the library is loaded.
 pub type PrismPluginQueryFn =
 	Option<unsafe extern "C" fn(host: *const PrismPluginHost, index: usize) -> *const PrismPluginBackend>;

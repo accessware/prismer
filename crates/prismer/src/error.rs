@@ -3,66 +3,132 @@ use std::error::Error as StdError;
 
 use prism_sys as sys;
 
-/// An error reported by prism or one of its backends.
+/// An error from prism, one of its backends, or this wrapper.
+///
+/// Most variants correspond to one of prism's error codes. A few, documented as such, come from this crate itself and
+/// never from prism. Codes this crate does not know, for example from a newer prism or a plugin, arrive as
+/// [`Error::Unrecognized`] with the code intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Error {
-	/// The library or backend has not been initialized.
+	/// The backend has not been initialized. Backends from this crate are always initialized, so this means a backend
+	/// lost its initialization, or a custom backend reported it.
 	NotInitialized,
-	/// A parameter was invalid, such as a string containing an interior NUL.
+	/// prism rejected an argument.
 	InvalidParam,
-	/// The operation is not implemented by this backend.
+	/// The backend does not implement the operation. Check [`Backend::features`](crate::Backend::features) first to
+	/// avoid it.
 	NotImplemented,
-	/// The backend has no voices available.
+	/// The backend has no voices.
 	NoVoices,
-	/// The requested voice does not exist.
+	/// No voice has the given index.
 	VoiceNotFound,
-	/// The backend failed to speak the text.
+	/// Speech failed.
 	SpeakFailure,
-	/// A memory allocation failed.
+	/// Allocation failed.
 	MemoryFailure,
-	/// A value was outside the accepted range.
+	/// A value, such as a volume, rate or pitch, was outside `0.0..=1.0`.
 	RangeOutOfBounds,
-	/// An internal error occurred inside prism.
+	/// An internal error occurred in prism or the backend.
 	Internal,
-	/// The backend is not currently speaking.
+	/// Nothing is being spoken.
 	NotSpeaking,
-	/// The backend is not currently paused.
+	/// Speech is not paused.
 	NotPaused,
-	/// The backend is already paused.
+	/// Speech is already paused.
 	AlreadyPaused,
-	/// Text passed to the backend was not valid UTF-8.
+	/// Text was not valid UTF-8. Text from this crate always is, so this comes only from a custom backend.
 	InvalidUtf8,
-	/// The operation is invalid in the current state.
+	/// The operation is not valid in the current state. A custom backend also reports this when it is re-entered on a
+	/// thread that is already inside it.
 	InvalidOperation,
-	/// The library or backend was already initialized.
+	/// The backend was already initialized. Backends from this crate never report it, since this crate treats it as
+	/// success.
 	AlreadyInitialized,
-	/// The requested backend is not available on this system.
+	/// The backend's underlying engine or screen reader is not available, or no backend could be created.
 	BackendNotAvailable,
-	/// The backend reported an invalid audio format.
+	/// prism reported an unspecified error.
+	Unknown,
+	/// The engine produced audio in a format that cannot be interpreted, such as zero channels.
 	InvalidAudioFormat,
-	/// An internal backend limit was exceeded.
+	/// The backend supports no more instances at once.
 	InternalBackendLimitExceeded,
-	/// The backend entered an undefined state.
+	/// The backend is in an undefined state and should be recreated. A custom backend that panicked reports this from
+	/// then on.
 	BackendEnteredUndefinedState,
-	/// A plugin library failed to load.
+	/// A plugin library could not be opened.
 	LibraryLoadFailed,
-	/// A plugin library was not a valid prism plugin.
+	/// A library is not a prism plugin.
 	LibraryInvalid,
-	/// A plugin library was built against an incompatible ABI.
+	/// A plugin declined this version of prism, supplied no backends, or was built for an incompatible plugin ABI.
 	IncompatibleAbi,
-	/// An error code this binding does not know about.
-	Unknown(i32),
+	/// An error code this crate does not know, with its value.
+	Unrecognized(i32),
+	/// A string passed to prism contained a NUL byte, which C strings cannot hold. Raised by this crate.
+	InteriorNul,
+	/// No backend with the given identifier or name is in the registry. Raised by this crate.
+	BackendNotFound,
+	/// The call would have re-entered a backend instance that this thread is already using, for example from inside
+	/// a custom backend or an audio callback, which prism does not permit. Raised by this crate.
+	Reentrant,
+	/// An argument was outside what prism can accept, for example a priority above [`i32::MAX`] or a path that is
+	/// not valid Unicode. Raised by this crate; the message names the argument.
+	InvalidArgument(&'static str),
+	/// prism's Java half has not been loaded, so its Android backends cannot be used. See
+	/// [`android::assume_loaded_by_java`](crate::android::assume_loaded_by_java). Raised by this crate.
+	JniNotInitialized,
 }
 
-/// A specialized [`Result`](core::result::Result) type for prism operations.
-pub type Result<T> = result::Result<T, Error>;
+/// A [`Result`](core::result::Result) whose error is [`Error`].
+pub type Result<T, E = Error> = result::Result<T, E>;
 
 impl Error {
-	pub(crate) const fn to_raw(self) -> sys::PrismError {
+	/// Converts a prism status code to a result.
+	pub(crate) const fn check(code: sys::PrismError) -> Result<()> {
+		match Self::from_code(code) {
+			None => Ok(()),
+			Some(error) => Err(error),
+		}
+	}
+
+	/// Returns the error a status code reports, or `None` for success.
+	pub(crate) const fn from_code(code: sys::PrismError) -> Option<Self> {
+		Some(match code {
+			sys::PRISM_OK => return None,
+			sys::PRISM_ERROR_NOT_INITIALIZED => Self::NotInitialized,
+			sys::PRISM_ERROR_INVALID_PARAM => Self::InvalidParam,
+			sys::PRISM_ERROR_NOT_IMPLEMENTED => Self::NotImplemented,
+			sys::PRISM_ERROR_NO_VOICES => Self::NoVoices,
+			sys::PRISM_ERROR_VOICE_NOT_FOUND => Self::VoiceNotFound,
+			sys::PRISM_ERROR_SPEAK_FAILURE => Self::SpeakFailure,
+			sys::PRISM_ERROR_MEMORY_FAILURE => Self::MemoryFailure,
+			sys::PRISM_ERROR_RANGE_OUT_OF_BOUNDS => Self::RangeOutOfBounds,
+			sys::PRISM_ERROR_INTERNAL => Self::Internal,
+			sys::PRISM_ERROR_NOT_SPEAKING => Self::NotSpeaking,
+			sys::PRISM_ERROR_NOT_PAUSED => Self::NotPaused,
+			sys::PRISM_ERROR_ALREADY_PAUSED => Self::AlreadyPaused,
+			sys::PRISM_ERROR_INVALID_UTF8 => Self::InvalidUtf8,
+			sys::PRISM_ERROR_INVALID_OPERATION => Self::InvalidOperation,
+			sys::PRISM_ERROR_ALREADY_INITIALIZED => Self::AlreadyInitialized,
+			sys::PRISM_ERROR_BACKEND_NOT_AVAILABLE => Self::BackendNotAvailable,
+			sys::PRISM_ERROR_UNKNOWN => Self::Unknown,
+			sys::PRISM_ERROR_INVALID_AUDIO_FORMAT => Self::InvalidAudioFormat,
+			sys::PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED => Self::InternalBackendLimitExceeded,
+			sys::PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE => Self::BackendEnteredUndefinedState,
+			sys::PRISM_ERROR_LIBRARY_LOAD_FAILED => Self::LibraryLoadFailed,
+			sys::PRISM_ERROR_LIBRARY_INVALID => Self::LibraryInvalid,
+			sys::PRISM_ERROR_INCOMPATIBLE_ABI => Self::IncompatibleAbi,
+			other => Self::Unrecognized(other),
+		})
+	}
+
+	/// The status code a custom backend reports to prism for this error.
+	///
+	/// Errors raised by this crate map to the nearest prism code.
+	pub(crate) const fn to_code(self) -> sys::PrismError {
 		match self {
-			Self::NotInitialized => sys::PRISM_ERROR_NOT_INITIALIZED,
-			Self::InvalidParam => sys::PRISM_ERROR_INVALID_PARAM,
+			Self::NotInitialized | Self::JniNotInitialized => sys::PRISM_ERROR_NOT_INITIALIZED,
+			Self::InvalidParam | Self::InteriorNul | Self::InvalidArgument(_) => sys::PRISM_ERROR_INVALID_PARAM,
 			Self::NotImplemented => sys::PRISM_ERROR_NOT_IMPLEMENTED,
 			Self::NoVoices => sys::PRISM_ERROR_NO_VOICES,
 			Self::VoiceNotFound => sys::PRISM_ERROR_VOICE_NOT_FOUND,
@@ -74,77 +140,56 @@ impl Error {
 			Self::NotPaused => sys::PRISM_ERROR_NOT_PAUSED,
 			Self::AlreadyPaused => sys::PRISM_ERROR_ALREADY_PAUSED,
 			Self::InvalidUtf8 => sys::PRISM_ERROR_INVALID_UTF8,
-			Self::InvalidOperation => sys::PRISM_ERROR_INVALID_OPERATION,
+			Self::InvalidOperation | Self::Reentrant => sys::PRISM_ERROR_INVALID_OPERATION,
 			Self::AlreadyInitialized => sys::PRISM_ERROR_ALREADY_INITIALIZED,
-			Self::BackendNotAvailable => sys::PRISM_ERROR_BACKEND_NOT_AVAILABLE,
+			Self::BackendNotAvailable | Self::BackendNotFound => sys::PRISM_ERROR_BACKEND_NOT_AVAILABLE,
+			Self::Unknown => sys::PRISM_ERROR_UNKNOWN,
 			Self::InvalidAudioFormat => sys::PRISM_ERROR_INVALID_AUDIO_FORMAT,
 			Self::InternalBackendLimitExceeded => sys::PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED,
 			Self::BackendEnteredUndefinedState => sys::PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE,
 			Self::LibraryLoadFailed => sys::PRISM_ERROR_LIBRARY_LOAD_FAILED,
 			Self::LibraryInvalid => sys::PRISM_ERROR_LIBRARY_INVALID,
 			Self::IncompatibleAbi => sys::PRISM_ERROR_INCOMPATIBLE_ABI,
-			Self::Unknown(code) => code,
+			// prism replaces anything outside its own range with PRISM_ERROR_UNKNOWN, and passes the rest through.
+			Self::Unrecognized(code) => code,
 		}
-	}
-}
-
-pub(crate) const fn check(code: sys::PrismError) -> Result<()> {
-	match code {
-		sys::PRISM_OK => Ok(()),
-		sys::PRISM_ERROR_NOT_INITIALIZED => Err(Error::NotInitialized),
-		sys::PRISM_ERROR_INVALID_PARAM => Err(Error::InvalidParam),
-		sys::PRISM_ERROR_NOT_IMPLEMENTED => Err(Error::NotImplemented),
-		sys::PRISM_ERROR_NO_VOICES => Err(Error::NoVoices),
-		sys::PRISM_ERROR_VOICE_NOT_FOUND => Err(Error::VoiceNotFound),
-		sys::PRISM_ERROR_SPEAK_FAILURE => Err(Error::SpeakFailure),
-		sys::PRISM_ERROR_MEMORY_FAILURE => Err(Error::MemoryFailure),
-		sys::PRISM_ERROR_RANGE_OUT_OF_BOUNDS => Err(Error::RangeOutOfBounds),
-		sys::PRISM_ERROR_INTERNAL => Err(Error::Internal),
-		sys::PRISM_ERROR_NOT_SPEAKING => Err(Error::NotSpeaking),
-		sys::PRISM_ERROR_NOT_PAUSED => Err(Error::NotPaused),
-		sys::PRISM_ERROR_ALREADY_PAUSED => Err(Error::AlreadyPaused),
-		sys::PRISM_ERROR_INVALID_UTF8 => Err(Error::InvalidUtf8),
-		sys::PRISM_ERROR_INVALID_OPERATION => Err(Error::InvalidOperation),
-		sys::PRISM_ERROR_ALREADY_INITIALIZED => Err(Error::AlreadyInitialized),
-		sys::PRISM_ERROR_BACKEND_NOT_AVAILABLE => Err(Error::BackendNotAvailable),
-		sys::PRISM_ERROR_INVALID_AUDIO_FORMAT => Err(Error::InvalidAudioFormat),
-		sys::PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED => Err(Error::InternalBackendLimitExceeded),
-		sys::PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE => Err(Error::BackendEnteredUndefinedState),
-		sys::PRISM_ERROR_LIBRARY_LOAD_FAILED => Err(Error::LibraryLoadFailed),
-		sys::PRISM_ERROR_LIBRARY_INVALID => Err(Error::LibraryInvalid),
-		sys::PRISM_ERROR_INCOMPATIBLE_ABI => Err(Error::IncompatibleAbi),
-		other => Err(Error::Unknown(other)),
 	}
 }
 
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let msg = match self {
-			Self::NotInitialized => "not initialized",
+		let message = match self {
+			Self::NotInitialized => "the backend is not initialized",
 			Self::InvalidParam => "invalid parameter",
-			Self::NotImplemented => "not implemented",
-			Self::NoVoices => "no voices available",
-			Self::VoiceNotFound => "voice not found",
-			Self::SpeakFailure => "speak failure",
-			Self::MemoryFailure => "memory allocation failure",
-			Self::RangeOutOfBounds => "range out of bounds",
+			Self::NotImplemented => "the backend does not implement this operation",
+			Self::NoVoices => "the backend has no voices",
+			Self::VoiceNotFound => "no voice has that index",
+			Self::SpeakFailure => "speech failed",
+			Self::MemoryFailure => "memory allocation failed",
+			Self::RangeOutOfBounds => "value out of range",
 			Self::Internal => "internal error",
-			Self::NotSpeaking => "not speaking",
-			Self::NotPaused => "not paused",
-			Self::AlreadyPaused => "already paused",
-			Self::InvalidUtf8 => "invalid UTF-8",
-			Self::InvalidOperation => "invalid operation",
-			Self::AlreadyInitialized => "already initialized",
+			Self::NotSpeaking => "nothing is being spoken",
+			Self::NotPaused => "speech is not paused",
+			Self::AlreadyPaused => "speech is already paused",
+			Self::InvalidUtf8 => "text is not valid UTF-8",
+			Self::InvalidOperation => "operation not valid in the current state",
+			Self::AlreadyInitialized => "the backend is already initialized",
 			Self::BackendNotAvailable => "backend not available",
-			Self::InvalidAudioFormat => "invalid audio format",
-			Self::InternalBackendLimitExceeded => "internal backend limit exceeded",
-			Self::BackendEnteredUndefinedState => "backend entered undefined state",
-			Self::LibraryLoadFailed => "library load failed",
-			Self::LibraryInvalid => "library invalid",
-			Self::IncompatibleAbi => "incompatible plugin ABI",
-			Self::Unknown(code) => return write!(f, "unknown prism error {code}"),
+			Self::Unknown => "unspecified error",
+			Self::InvalidAudioFormat => "the backend produced audio in an invalid format",
+			Self::InternalBackendLimitExceeded => "the backend supports no more instances",
+			Self::BackendEnteredUndefinedState => "the backend entered an undefined state and should be recreated",
+			Self::LibraryLoadFailed => "the plugin library could not be loaded",
+			Self::LibraryInvalid => "the library is not a prism plugin",
+			Self::IncompatibleAbi => "the plugin is incompatible with this prism",
+			Self::Unrecognized(code) => return write!(f, "unrecognized prism error code {code}"),
+			Self::InteriorNul => "string contains a NUL byte",
+			Self::BackendNotFound => "no such backend in the registry",
+			Self::Reentrant => "the call would re-enter a backend already in use on this thread",
+			Self::InvalidArgument(what) => return write!(f, "invalid argument: {what}"),
+			Self::JniNotInitialized => "prism's Java half has not been loaded",
 		};
-		f.write_str(msg)
+		f.write_str(message)
 	}
 }
 

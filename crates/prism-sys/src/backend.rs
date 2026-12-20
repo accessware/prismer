@@ -1,17 +1,22 @@
-//! Backend instances and the operations on them.
+//! Backend handles and the operations on them. Their shared contract is in the
+//! [crate documentation](crate#backend-handles).
 
 use core::ffi::{c_char, c_void};
 
-use crate::PrismError;
+use crate::{PrismError, opaque};
 
-/// An opaque backend instance obtained from a registry.
-#[repr(C)]
-#[derive(Debug)]
-pub struct PrismBackend {
-	_opaque: [u8; 0],
+opaque! {
+	/// A handle to a backend instance.
+	///
+	/// A handle keeps its instance alive. It does not depend on the context or registry it came from, and stays valid
+	/// after both are gone, until [`prism_backend_free`].
+	PrismBackend
 }
 
-/// Receives audio samples from `prism_backend_speak_to_memory`.
+/// Receives synthesized audio from [`prism_backend_speak_to_memory`].
+///
+/// `samples` points at `sample_count` interleaved `f32` samples, valid only for the duration of the call; it may be
+/// null when `sample_count` is zero.
 pub type PrismAudioCallback = Option<
 	unsafe extern "C" fn(
 		userdata: *mut c_void,
@@ -23,196 +28,187 @@ pub type PrismAudioCallback = Option<
 >;
 
 unsafe extern "C" {
-	/// Releases a backend instance.
+	/// Frees a handle. The instance is destroyed with its last handle. A no-op for null.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// The pointer is invalid once this returns.
+	/// `backend` must be null or a live handle, not in use by a call on another thread, and not used afterwards.
 	pub fn prism_backend_free(backend: *mut PrismBackend);
-	/// Returns the human-readable name of a backend.
+	/// Returns the backend's name: NUL-terminated, owned by the instance, and valid while the handle is.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_name(backend: *mut PrismBackend) -> *const c_char;
-	/// Returns a bitmask of all features supported by this backend, as well as other information.
+	/// Returns the backend's feature bits, including whether it is available right now. Valid before initialization.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_get_features(backend: *mut PrismBackend) -> u64;
-	/// Initializes a backend instance.
+	/// Initializes the instance.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_initialize(backend: *mut PrismBackend) -> PrismError;
-	/// Synthesizes speech from the given text and plays it through the default audio output.
+	/// Speaks `text`, first silencing current speech if `interrupt` is set.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `text` must be a non-null, NUL-terminated UTF-8 string valid for the call.
+	/// See [backend handles](crate#backend-handles). `text` must be a NUL-terminated string valid for the call.
 	pub fn prism_backend_speak(backend: *mut PrismBackend, text: *const c_char, interrupt: bool) -> PrismError;
-	/// Synthesizes speech from the given text and delivers the audio samples to a callback function.
+	/// Synthesizes `text` and delivers the audio to `callback` with `userdata`.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `text` must be a non-null, NUL-terminated UTF-8 string valid for the call.
-	/// `userdata` is passed through untouched; it must satisfy whatever the paired callback expects and stay alive as long as that callback can run.
+	/// See [backend handles](crate#backend-handles). `text` must be a NUL-terminated string valid for the call. `callback` must
+	/// be non-null and sound to call with `userdata` from any thread, for as long as the backend may call it, which
+	/// for some backends is beyond the return of this function.
 	pub fn prism_backend_speak_to_memory(
 		backend: *mut PrismBackend,
 		text: *const c_char,
 		callback: PrismAudioCallback,
 		userdata: *mut c_void,
 	) -> PrismError;
-	/// Outputs text to a connected braille display.
+	/// Shows `text` on a braille display.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `text` must be a non-null, NUL-terminated UTF-8 string valid for the call.
+	/// See [backend handles](crate#backend-handles). `text` must be a NUL-terminated string valid for the call.
 	pub fn prism_backend_braille(backend: *mut PrismBackend, text: *const c_char) -> PrismError;
-	/// Outputs text using all available modalities supported by the backend.
+	/// Presents `text` through every modality the backend has, first silencing current speech if `interrupt` is set.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `text` must be a non-null, NUL-terminated UTF-8 string valid for the call.
+	/// See [backend handles](crate#backend-handles). `text` must be a NUL-terminated string valid for the call.
 	pub fn prism_backend_output(backend: *mut PrismBackend, text: *const c_char, interrupt: bool) -> PrismError;
-	/// Immediately stops any currently playing speech.
+	/// Stops speech.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_stop(backend: *mut PrismBackend) -> PrismError;
-	/// Pauses currently playing speech.
+	/// Pauses speech.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_pause(backend: *mut PrismBackend) -> PrismError;
-	/// Resumes previously paused speech.
+	/// Resumes paused speech.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_resume(backend: *mut PrismBackend) -> PrismError;
-	/// Queries whether the backend is currently producing speech output.
+	/// Reports whether the backend is speaking.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_speaking` must be null, or a writable pointer to a `bool`.
+	/// See [backend handles](crate#backend-handles). `out_speaking` must be writable.
 	pub fn prism_backend_is_speaking(backend: *mut PrismBackend, out_speaking: *mut bool) -> PrismError;
-	/// Sets the speech volume.
+	/// Sets the volume, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_set_volume(backend: *mut PrismBackend, volume: f32) -> PrismError;
-	/// Retrieves the current speech volume.
+	/// Reads the volume, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_volume` must be null, or a writable pointer to a `f32`.
+	/// See [backend handles](crate#backend-handles). `out_volume` must be writable.
 	pub fn prism_backend_get_volume(backend: *mut PrismBackend, out_volume: *mut f32) -> PrismError;
-	/// Sets the speech rate (speed).
+	/// Sets the rate, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_set_rate(backend: *mut PrismBackend, rate: f32) -> PrismError;
-	/// Retrieves the current speech rate.
+	/// Reads the rate, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_rate` must be null, or a writable pointer to a `f32`.
+	/// See [backend handles](crate#backend-handles). `out_rate` must be writable.
 	pub fn prism_backend_get_rate(backend: *mut PrismBackend, out_rate: *mut f32) -> PrismError;
-	/// Sets the speech pitch.
+	/// Sets the pitch, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_set_pitch(backend: *mut PrismBackend, pitch: f32) -> PrismError;
-	/// Retrieves the current speech pitch.
+	/// Reads the pitch, from 0.0 to 1.0.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_pitch` must be null, or a writable pointer to a `f32`.
+	/// See [backend handles](crate#backend-handles). `out_pitch` must be writable.
 	pub fn prism_backend_get_pitch(backend: *mut PrismBackend, out_pitch: *mut f32) -> PrismError;
-	/// Refreshes the backend's internal voice list.
+	/// Re-enumerates the backend's voices.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_refresh_voices(backend: *mut PrismBackend) -> PrismError;
-	/// Returns the number of voices available from the backend.
+	/// Counts the backend's voices.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_count` must be null, or a writable pointer to a `usize`.
+	/// See [backend handles](crate#backend-handles). `out_count` must be writable.
 	pub fn prism_backend_count_voices(backend: *mut PrismBackend, out_count: *mut usize) -> PrismError;
-	/// Retrieves the human-readable name of a voice.
+	/// Reads the name of a voice.
+	///
+	/// On success `*out_name` points at a NUL-terminated string stored in this handle, valid until the next
+	/// `prism_backend_get_voice_name` on it or its free.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_name` must be null, or a writable pointer to a `*const c_char`.
+	/// See [backend handles](crate#backend-handles). `out_name` must be writable.
 	pub fn prism_backend_get_voice_name(
 		backend: *mut PrismBackend,
 		voice_id: usize,
 		out_name: *mut *const c_char,
 	) -> PrismError;
-	/// Retrieves the language code or language string of a voice.
+	/// Reads the language of a voice.
+	///
+	/// On success `*out_language` points at a NUL-terminated string stored in this handle, valid until the next
+	/// `prism_backend_get_voice_language` on it or its free.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_language` must be null, or a writable pointer to a `*const c_char`.
+	/// See [backend handles](crate#backend-handles). `out_language` must be writable.
 	pub fn prism_backend_get_voice_language(
 		backend: *mut PrismBackend,
 		voice_id: usize,
 		out_language: *mut *const c_char,
 	) -> PrismError;
-	/// Selects a voice to use for subsequent speech synthesis.
+	/// Selects a voice.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
+	/// See [backend handles](crate#backend-handles).
 	pub fn prism_backend_set_voice(backend: *mut PrismBackend, voice_id: usize) -> PrismError;
-	/// Retrieves the index of the currently selected voice.
+	/// Reads the index of the selected voice.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_voice_id` must be null, or a writable pointer to a `usize`.
+	/// See [backend handles](crate#backend-handles). `out_voice_id` must be writable.
 	pub fn prism_backend_get_voice(backend: *mut PrismBackend, out_voice_id: *mut usize) -> PrismError;
-	/// Retrieves the number of audio channels produced by the backend.
+	/// Reads the channel count of synthesized audio.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_channels` must be null, or a writable pointer to a `usize`.
+	/// See [backend handles](crate#backend-handles). `out_channels` must be writable.
 	pub fn prism_backend_get_channels(backend: *mut PrismBackend, out_channels: *mut usize) -> PrismError;
-	/// Retrieves the sample rate of audio produced by the backend.
+	/// Reads the sample rate of synthesized audio, in hertz.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_sample_rate` must be null, or a writable pointer to a `usize`.
+	/// See [backend handles](crate#backend-handles). `out_sample_rate` must be writable.
 	pub fn prism_backend_get_sample_rate(backend: *mut PrismBackend, out_sample_rate: *mut usize) -> PrismError;
-	/// Retrieves the native bit depth of audio produced by the backend.
+	/// Reads the engine's native bit depth. Audio is always delivered as `f32` regardless.
 	///
 	/// # Safety
 	///
-	/// `backend` must be a live backend that has not been passed to `prism_backend_free`.
-	/// `out_bit_depth` must be null, or a writable pointer to a `usize`.
+	/// See [backend handles](crate#backend-handles). `out_bit_depth` must be writable.
 	pub fn prism_backend_get_bit_depth(backend: *mut PrismBackend, out_bit_depth: *mut usize) -> PrismError;
 }

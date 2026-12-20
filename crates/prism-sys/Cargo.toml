@@ -39,8 +39,15 @@ exclude = [
 workspace = true
 
 [build-dependencies]
+cc = "1.2"
 cmake = "0.1.58"
 pkg-config = "0.3.34"
 
 [features]
+# Builds and links prism as a static library. Ignored on iOS, tvOS, watchOS and visionOS, which always link it
+# statically, and on Android, which always links it shared.
 static = []
+
+[package.metadata.docs.rs]
+# The build script builds nothing on docs.rs, which has neither the toolchain nor the platform libraries prism needs.
+all-features = true

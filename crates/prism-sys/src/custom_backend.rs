@@ -1,4 +1,18 @@
-//! The vtable a custom backend implements.
+//! The vtable a custom backend implements, registered with [`prism_registry_builder_add_backend`](crate::prism_registry_builder_add_backend).
+//!
+//! What prism requires of the functions in a vtable, beyond their signatures:
+//!
+//! * `create` may run on any thread, including several at once, and including prism's availability poll thread, which
+//!   makes instances of its own that it never initializes. Every other function may run on any thread, but never
+//!   concurrently for one instance, as long as callers keep to prism's thread safety rules.
+//! * `destroy` runs exactly once per instance, after every other call on it, and before `userdata_free`.
+//! * Text arguments are valid UTF-8, NUL-terminated, and valid only for the call. prism has already checked that the
+//!   instance is initialized and, for setters, that values lie within `0.0..=1.0`.
+//! * Out-parameters are written only on success. A string returned through one must stay valid until the next
+//!   voice name or language query on the same instance; prism copies it before returning to its caller.
+//! * The `speak_to_memory` callback must only be invoked before that call returns, never concurrently with itself,
+//!   and with samples valid for the duration of each invocation. It may be invoked from any thread.
+//! * No function may unwind or throw across the C boundary.
 
 use core::ffi::{c_char, c_void};
 
