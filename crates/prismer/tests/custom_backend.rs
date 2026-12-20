@@ -230,15 +230,34 @@ fn registry_queries_find_custom_backends() {
 	assert_eq!(Prism::new().unwrap().find_backend("Findable"), None);
 }
 
+/// A backend that always initializes, registered under the backends a test is about so that `create_best` never
+/// falls through to a built-in one: on macOS, those wait for the main thread, which `cargo test` never lets run.
+struct Fallback;
+
+impl CustomBackend for Fallback {
+	const FEATURES: Features = Features::SPEAK;
+
+	fn speak(&mut self, _text: &str, _interrupt: bool) -> Result<()> {
+		Ok(())
+	}
+}
+
 #[test]
 fn create_best_takes_the_highest_priority_that_initializes() {
-	let (script, _id, _registry, prism) = scripted("Best", 100_000);
-	let best = prism.create_best().unwrap();
-	assert_eq!(best.name(), "Best");
+	let script = Arc::new(Script::default());
+	let mut builder = RegistryBuilder::new().unwrap();
+	let _best = builder
+		.add_backend("Best", 100_000, {
+			let script = Arc::clone(&script);
+			move || Some(Scripted { script: Arc::clone(&script), rate: 0.5, voice: 0 })
+		})
+		.unwrap();
+	let _fallback = builder.add_backend("Fallback", 50_000, || Some(Fallback)).unwrap();
+	let registry = builder.build().unwrap();
+	let prism = Prism::builder().registry(&registry).build().unwrap();
+	assert_eq!(prism.create_best().unwrap().name(), "Best");
 	script.fail_initialize.store(true, Ordering::SeqCst);
-	if let Ok(fallback) = prism.create_best() {
-		assert_ne!(fallback.name(), "Best");
-	}
+	assert_eq!(prism.create_best().unwrap().name(), "Fallback");
 }
 
 #[test]
@@ -252,11 +271,10 @@ fn explicit_selection_only_backends_are_never_best() {
 	}
 	let mut builder = RegistryBuilder::new().unwrap();
 	let hidden = builder.add_backend("Hidden", 200_000, || Some(Hidden)).unwrap();
+	let _visible = builder.add_backend("Visible", 100_000, || Some(Fallback)).unwrap();
 	let registry = builder.build().unwrap();
 	let prism = Prism::builder().registry(&registry).build().unwrap();
-	if let Ok(best) = prism.create_best() {
-		assert_ne!(best.name(), "Hidden");
-	}
+	assert_eq!(prism.create_best().unwrap().name(), "Visible");
 	assert_eq!(prism.create(hidden).unwrap().name(), "Hidden");
 }
 

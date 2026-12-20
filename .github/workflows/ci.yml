@@ -24,7 +24,9 @@ jobs:
       - run: cargo fmt --all --check
   check:
     name: Clippy and tests (${{ matrix.target }})
-    # prism is C++ built for each architecture, so every target with a runner of its own is tested on it. x86 Windows runs on the x64 runner, the only one named with --target, since cargo leaves a shared prism off the library path of doctests built for a named target.
+    # prism is C++ built for each architecture, so every target with a runner of its own is tested on it. x86 Windows runs on the x64 runner, the only one named with --target, since cargo leaves a shared prism off the library path of doctests built for a named target (a step below puts it back).
+    # A hang, such as a test reaching an Apple backend that waits for the main thread, fails the job instead of running for hours.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
